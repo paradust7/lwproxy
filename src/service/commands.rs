@@ -1,3 +1,4 @@
+use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::ProxyClientHandle;
 use crate::service::ProxyServiceHandle;
@@ -87,8 +88,27 @@ impl<'a> CommandProcessor<'a> {
                 if tokens.len() != 1 {
                     anyhow::bail!("Bad args to NEWADDR");
                 }
-                let (address, passcode) = self.service.assign().await;
-                response = format!("ADDR {} {}", address, passcode);
+                let (address, passcode, joincode) = self.service.assign().await;
+                response = format!("ADDR {} {} {}", address, passcode, joincode);
+            }
+            Some(&"JOIN") => {
+                if tokens.len() != 2 {
+                    anyhow::bail!("Bad args to JOIN");
+                }
+                let joincode = JoinCode::parse(tokens[1]).context("Bad join code in JOIN")?;
+                let peer = self.client.remote_addr().ip();
+                match self.service.join(&joincode, peer).await {
+                    Ok(port) => {
+                        response = format!("JOIN OK {}", port);
+                    }
+                    Err(err) => {
+                        // A code that was never issued, or whose assignment
+                        // has expired, is answered rather than fatal: the
+                        // page that asked shows the player what went wrong.
+                        log::info!("C{}: JOIN refused ({})", self.client.id(), err);
+                        response = format!("JOIN FAILED");
+                    }
+                }
             }
             Some(&"BIND") => {
                 if relay_tx.is_none() {

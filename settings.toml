@@ -27,6 +27,12 @@ bind_address = "[::]:7777"
 #bind_address = "0.0.0.0:1433"
 #tls_self = true
 
+# Real internet UDP ports the proxy will use for listening for
+# external connections. These must not be firewalled.
+# Omit to let the OS choose the ports.
+[invite]
+port_range = [10000, 65000]
+
 [http_proxy]
 allowed_hosts = [
   "content.luanti.org",

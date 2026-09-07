@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use crate::service::connectproxy::ConnectProxy;
 use crate::service::dnsproxy::DNSProxy;
 use crate::service::lease::ProxyLease;
+use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::net::code::PROXY_ADDRESS;
 use crate::service::net::network::Network;
@@ -45,9 +46,14 @@ impl ProxyServiceHandle {
         guard.remove_client(client, err).await
     }
 
-    pub async fn assign(&self) -> (Ipv6Addr, Passcode) {
+    pub async fn assign(&self) -> (Ipv6Addr, Passcode, JoinCode) {
         let guard = self.inner.lock().await;
         guard.network.assign()
+    }
+
+    pub async fn join(&self, code: &JoinCode, peer: IpAddr) -> anyhow::Result<u16> {
+        let guard = self.inner.lock().await;
+        guard.network.join(code, peer)
     }
 
     pub async fn bind(

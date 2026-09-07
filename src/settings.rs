@@ -27,11 +27,23 @@ pub struct ServeConfig {
 pub struct HttpProxyConfig {
     pub allowed_hosts: Vec<String>,
 }
+/// UDP ports handed to desktop players who follow an invite link.
+#[derive(Debug, Deserialize)]
+pub struct InviteConfig {
+    /// Inclusive range of ports to pick from. These face the internet
+    /// directly, so they are what has to be open in the firewall. Without
+    /// this section the operating system picks the port, which is only any
+    /// use where nothing stands between the proxy and the internet.
+    pub port_range: (u16, u16),
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Settings {
     pub serve: Vec<ServeConfig>,
     // Hosts that the HTTP proxy will allow
     pub http_proxy: HttpProxyConfig,
+    // Ports used to let desktop Luanti reach a game hosted in a browser
+    pub invite: Option<InviteConfig>,
 }
 
 impl Settings {

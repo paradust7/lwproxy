@@ -80,3 +80,41 @@ impl fmt::Display for Passcode {
         write!(f, "{}", self.code)
     }
 }
+
+/// Length of a join code, in characters.
+pub const JOINCODE_LEN: usize = 16;
+
+/// The code a host hands out to invite a desktop player into its game.
+///
+/// Unlike the passcode, this one is meant to travel: it goes in a link, and
+/// whoever opens that link is let through to the host. It is 64 random bits
+/// so that it cannot be found by guessing, and is written as hex so that it
+/// survives being pasted around.
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+pub struct JoinCode {
+    code: u64,
+}
+
+impl JoinCode {
+    pub fn new() -> Self {
+        let mut rng = rand::rngs::ThreadRng::default();
+        Self { code: rng.random() }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(text.len() == JOINCODE_LEN, "Join code has the wrong length");
+        anyhow::ensure!(
+            text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "Join code has invalid characters"
+        );
+        Ok(Self {
+            code: u64::from_str_radix(text, 16)?,
+        })
+    }
+}
+
+impl fmt::Display for JoinCode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:016x}", self.code)
+    }
+}
