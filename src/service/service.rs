@@ -51,7 +51,7 @@ impl ProxyServiceHandle {
         guard.network.assign()
     }
 
-    pub async fn join(&self, code: &JoinCode, peer: IpAddr) -> anyhow::Result<u16> {
+    pub async fn join(&self, code: &JoinCode, peer: IpAddr) -> anyhow::Result<(Ipv6Addr, u16)> {
         let guard = self.inner.lock().await;
         guard.network.join(code, peer)
     }

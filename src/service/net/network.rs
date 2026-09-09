@@ -188,12 +188,18 @@ impl Network {
     }
 
     /// Lets `peer` through to the host that handed out `code`, and says
-    /// which internet-facing UDP port to reach it on.
+    /// where to reach it: the host's address on the virtual network, which
+    /// is what another browser dials, and the internet-facing UDP port,
+    /// which is what desktop Luanti dials.
     ///
     /// The port is opened here rather than when the address was assigned:
     /// most clients never host anything, and a port held open for each of
     /// them would be a port wasted.
-    pub fn join(self: &Arc<Self>, code: &JoinCode, peer: IpAddr) -> anyhow::Result<u16> {
+    pub fn join(
+        self: &Arc<Self>,
+        code: &JoinCode,
+        peer: IpAddr,
+    ) -> anyhow::Result<(Ipv6Addr, u16)> {
         let peer = unmap(peer);
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
@@ -245,7 +251,7 @@ impl Network {
                 virt
             );
         }
-        Ok(port)
+        Ok((address, port))
     }
 
     /// Claims a port on the address the passcode was issued for.

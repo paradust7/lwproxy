@@ -98,8 +98,10 @@ impl<'a> CommandProcessor<'a> {
                 let joincode = JoinCode::parse(tokens[1]).context("Bad join code in JOIN")?;
                 let peer = self.client.remote_addr().ip();
                 match self.service.join(&joincode, peer).await {
-                    Ok(port) => {
-                        response = format!("JOIN OK {}", port);
+                    Ok((address, port)) => {
+                        // Port is the internet-exposed UDP port, but address is the
+                        // virtual address of the serving host.
+                        response = format!("JOIN OK {} {}", port, address);
                     }
                     Err(err) => {
                         // A code that was never issued, or whose assignment
