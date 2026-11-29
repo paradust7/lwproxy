@@ -2,7 +2,6 @@ use anyhow::Context;
 use config::Config;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
-use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde::Deserialize;
 use std::fs;
 use std::io;
@@ -12,7 +11,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 pub static SETTINGS: OnceLock<Arc<Settings>> = OnceLock::new();
-pub static SELFCERT: OnceLock<TLSCert> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 pub struct ServeConfig {
@@ -20,7 +18,6 @@ pub struct ServeConfig {
     pub bind_address: SocketAddr,
     pub tls_cert: Option<path::PathBuf>,
     pub tls_key: Option<path::PathBuf>,
-    pub tls_self: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,15 +77,6 @@ impl Clone for TLSCert {
 
 impl ServeConfig {
     pub fn read_certs(&self) -> anyhow::Result<TLSCert> {
-        if self.tls_self.is_some_and(|b| b) {
-            return Ok(SELFCERT
-                .get_or_init(|| {
-                    TLSCert::make_self_cert()
-                        .context("Generating self-signed certificate")
-                        .unwrap()
-                })
-                .clone());
-        }
         let tls_cert = self
             .tls_cert
             .as_ref()
@@ -122,18 +110,5 @@ impl ServeConfig {
             .context("failed to read private key")?
             .context("empty private key")?;
         Ok(TLSCert { chain, key })
-    }
-}
-
-impl TLSCert {
-    fn make_self_cert() -> anyhow::Result<Self> {
-        log::info!("Generating self-signed certificate");
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-        let cert_der = CertificateDer::from(cert.cert);
-        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        Ok(Self {
-            chain: vec![cert_der],
-            key: PrivateKeyDer::Pkcs8(key),
-        })
     }
 }

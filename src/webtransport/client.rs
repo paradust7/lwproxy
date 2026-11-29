@@ -1,13 +1,20 @@
+use std::time::Duration;
+
 use anyhow::Context;
 use bytes::Bytes;
 use bytes::BytesMut;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::sync::mpsc::UnboundedSender;
+use web_transport_quinn::quinn::ConnectionError;
+use web_transport_quinn::quinn::SendDatagramError;
+use web_transport_quinn::quinn::TransportErrorCode;
 use web_transport_quinn::RecvStream;
 use web_transport_quinn::Request;
 use web_transport_quinn::SendStream;
 use web_transport_quinn::Session;
+use web_transport_quinn::SessionError;
+use web_transport_quinn::WebTransportError;
 
 use crate::service::commands::CommandProcessor;
 use crate::service::commands::MAX_COMMAND_SIZE;
@@ -16,6 +23,14 @@ use crate::service::ProxyClientHandle;
 use crate::service::ProxyServiceHandle;
 
 pub static READ_BUFFER_SIZE: usize = 16384;
+
+/// How long a session that is ending waits for the client to take what was
+/// already written to the stream, before closing regardless.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Session close codes.
+const CLOSE_DONE: u32 = 0;
+const CLOSE_ERROR: u32 = 1;
 
 pub struct WebTransportClientRunner {
     service: ProxyServiceHandle,
@@ -55,11 +70,28 @@ impl WebTransportClientRunner {
             .new_client("WebTransport", session.remote_address())
             .await;
 
-        let res = self.handle_session(&client, &session).await;
+        let res = match self.handle_session(&client, &session).await {
+            Ok(()) => {
+                self.shutdown(&client, &session).await;
+                Ok(())
+            }
+            Err(err) => match closed_by_peer(&session) {
+                Some(reason) => {
+                    log::info!("C{}: Session closed by client ({})", client.id(), reason);
+                    Ok(())
+                }
+                None => {
+                    session.close(CLOSE_ERROR, b"Error");
+                    Err(err)
+                }
+            },
+        };
         self.service.remove_client(client, res.err()).await;
         Ok(())
     }
 
+    /// Runs the session until it should end. Ok means it is to be ended
+    /// cleanly, and an error that the session failed or the client went away.
     async fn handle_session(
         &mut self,
         client: &ProxyClientHandle,
@@ -88,9 +120,18 @@ impl WebTransportClientRunner {
                     let data = data?;
                     let available = data.len();
                     if available == 0 {
-                        // The client closed the stream. Stop polling it, or the
-                        // read would complete immediately forever.
+                        // The client closed its side of the stream. Stop
+                        // polling it, or the read would complete immediately
+                        // forever.
                         recv = None;
+                        // A bound link carries its traffic in datagrams, so
+                        // it has no further use for the stream. Without a
+                        // lease no command can be sent any more, and a
+                        // stream relay has no half-close, so either of those
+                        // ends here, as a WebSocket would.
+                        if self.lease.is_none() || !self.relay_udp {
+                            return Ok(());
+                        }
                     } else {
                         self.handle_data(client, data).await?;
                         recv.as_mut().unwrap().consume(available);
@@ -98,38 +139,79 @@ impl WebTransportClientRunner {
                 },
                 res = session.read_datagram() => {
                     let msg = res?;
-                    self.handle_datagram(msg).await?
+                    self.handle_datagram(msg)?
                 },
                 r = relay_rx.recv() => {
-                    self.handle_relay(r, session).await?
+                    if self.handle_relay(client, r, session).await? {
+                        return Ok(());
+                    }
                 },
             };
-
-            log::info!("echo successful!");
         }
     }
 
-    async fn handle_relay(&mut self, r: Option<Bytes>, session: &Session) -> anyhow::Result<()> {
-        match r {
-            Some(data) => {
-                if data.len() == 0 {
-                    // This might signal the end of the lease.
-                    if let Some(lease) = &self.lease {
-                        if !lease.is_live() {
-                            anyhow::bail!("Lease ended");
-                        }
-                    }
-                    return Ok(());
+    /// Ends the session cleanly: the lease is let go, then the client is
+    /// given a chance to read whatever is still on its way, as a WebSocket
+    /// close would let it.
+    async fn shutdown(&mut self, client: &ProxyClientHandle, session: &Session) {
+        self.lease = None;
+        if let Some(send) = self.send.as_mut() {
+            // Closing the session throws away stream data that has not been
+            // delivered yet, so wait for it to be acknowledged first.
+            if send.finish().is_ok() {
+                if tokio::time::timeout(DRAIN_TIMEOUT, send.stopped())
+                    .await
+                    .is_err()
+                {
+                    log::info!(
+                        "C{}: Timed out delivering the rest of the stream",
+                        client.id()
+                    );
                 }
-                if self.relay_udp {
-                    session.send_datagram(data)?;
-                } else {
-                    self.send.as_mut().unwrap().write_all(&data).await?;
-                }
-                return Ok(());
             }
-            None => anyhow::bail!("Relay closed"),
         }
+        session.close(CLOSE_DONE, b"Done");
+    }
+
+    /// Handles what came over the relay from the lease. Returns true when
+    /// the lease is over, and with it the session.
+    async fn handle_relay(
+        &mut self,
+        client: &ProxyClientHandle,
+        r: Option<Bytes>,
+        session: &Session,
+    ) -> anyhow::Result<bool> {
+        let data = match r {
+            Some(data) => data,
+            // The relay is shut down to indicate close.
+            None => return Ok(true),
+        };
+        if data.is_empty() {
+            // This might signal the end of the lease.
+            if let Some(lease) = &self.lease {
+                if !lease.is_live() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if self.relay_udp {
+            match session.send_datagram(data) {
+                Ok(()) => {}
+                Err(SessionError::SendDatagramError(SendDatagramError::TooLarge)) => {
+                    // Like any UDP datagram that doesn't fit the path, it
+                    // is lost, and the link carries on.
+                    log::info!(
+                        "C{}: Dropping datagram too large for the session",
+                        client.id()
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            self.send.as_mut().unwrap().write_all(&data).await?;
+        }
+        Ok(false)
     }
 
     /// Handle bytes arriving on the command stream. All of `data` is consumed,
@@ -188,13 +270,35 @@ impl WebTransportClientRunner {
         Ok(())
     }
 
-    async fn handle_datagram(&mut self, msg: Bytes) -> anyhow::Result<()> {
+    fn handle_datagram(&mut self, msg: Bytes) -> anyhow::Result<()> {
+        // Datagrams are only of use on a bound link. Anywhere else they are
+        // dropped, as a stray UDP datagram would be.
         if let Some(lease) = &self.lease {
-            if !self.relay_udp {
-                anyhow::bail!("Got datagram on relay expected to be reliable")
+            if self.relay_udp {
+                lease.send(msg)?;
             }
-            lease.send(msg)?;
         }
         Ok(())
     }
+}
+
+/// Why the session was closed, when it was the client that closed it.
+///
+/// A client closing the session shows up as a WebTransport close, carrying
+/// the code from its close capsule, or from the connection close when it
+/// closed the connection outright. A close with a code outside the
+/// WebTransport range, or a plain QUIC close without error, is still the
+/// client's doing. Whatever the code, it is the client's choice, as any close
+/// frame is on a WebSocket.
+fn closed_by_peer(session: &Session) -> Option<SessionError> {
+    let reason = session.close_reason()?;
+    let by_peer = match &reason {
+        SessionError::WebTransportError(WebTransportError::Closed(..)) => true,
+        SessionError::ConnectionError(ConnectionError::ApplicationClosed(_)) => true,
+        SessionError::ConnectionError(ConnectionError::ConnectionClosed(close)) => {
+            close.error_code == TransportErrorCode::NO_ERROR
+        }
+        _ => false,
+    };
+    by_peer.then_some(reason)
 }
