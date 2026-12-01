@@ -31,6 +31,13 @@ bind_address = "[::]:7777"
 # Omit to let the OS choose the ports.
 #port_range = [10000, 65000]
 
+# Every IP address of every proxy in the group, this one included.
+# Proxies refuse to forward connections to each other, because
+# doing so would obscure the origin's IP. Instead, when web clients
+# detect that they are connecting to an open UDP port on a proxy,
+# they connect directly using the DIAL command.
+#peer_proxies = ["203.0.113.10", "203.0.113.20", "2001:db8::10"]
+
 [http_proxy]
 allowed_hosts = [
   "content.luanti.org",

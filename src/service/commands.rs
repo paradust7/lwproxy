@@ -173,6 +173,36 @@ impl<'a> CommandProcessor<'a> {
                     }
                 };
             }
+            // Browser client joins a game on this proxy using DIAL.
+            // After DIAL OK, every datagram on the link is proxied
+            // with no frame around it.
+            Some(&"DIAL") => {
+                if relay_tx.is_none() {
+                    anyhow::bail!("DIAL command with missing relay");
+                }
+                if tokens.len() != 2 {
+                    anyhow::bail!("Bad args to DIAL");
+                }
+                let port: u16 = tokens[1].parse().context("Bad port in DIAL")?;
+                let relay = relay_tx.as_ref().unwrap().clone();
+                match self
+                    .service
+                    .dial(port, self.client.remote_addr().ip(), relay)
+                    .await
+                {
+                    Ok(lease) => {
+                        relay_tx.take();
+                        new_lease = Some(lease);
+                        relay_udp = true;
+                        response = format!("DIAL OK");
+                    }
+                    Err(err) => {
+                        // Not open, or no longer open.
+                        log::info!("C{}: DIAL refused ({})", self.client.id(), err);
+                        response = format!("DIAL FAILED");
+                    }
+                }
+            }
             Some(&"BIND") => {
                 if relay_tx.is_none() {
                     anyhow::bail!("BIND command with missing relay");

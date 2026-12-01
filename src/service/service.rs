@@ -91,6 +91,16 @@ impl ProxyServiceHandle {
         guard.network.bind(passcode, bind_port, relay_tx)
     }
 
+    pub async fn dial(
+        &self,
+        port: u16,
+        ip: IpAddr,
+        relay_tx: UnboundedSender<Bytes>,
+    ) -> anyhow::Result<ProxyLease> {
+        let guard = self.inner.lock().await;
+        guard.network.dial(port, ip, relay_tx)
+    }
+
     pub async fn route(
         &self,
         addr: SocketAddr,

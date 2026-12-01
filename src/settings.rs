@@ -5,6 +5,7 @@ use rustls::pki_types::PrivateKeyDer;
 use serde::Deserialize;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path;
 use std::sync::Arc;
@@ -34,6 +35,13 @@ pub struct InviteConfig {
     /// Inclusive range of UDP ports to pick from. These face the internet
     /// directly, so must not be firewalled. If omitted, the OS chooses.
     pub port_range: Option<(u16, u16)>,
+    /// Every IP address of every proxy in the group, this one included.
+    /// Proxies refuse to forward connections to each other, because
+    /// doing so would obscure the origin's IP. Instead, when web clients
+    /// detect that they are connecting to an open UDP port on a proxy,
+    /// they connect directly using the DIAL command.
+    #[serde(default)]
+    pub peer_proxies: Vec<IpAddr>,
 }
 
 #[derive(Debug, Deserialize)]

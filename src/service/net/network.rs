@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -19,6 +22,7 @@ use crate::service::lease::LeaseHandler;
 use crate::service::lease::ProxyLease;
 use crate::settings::Settings;
 
+use super::admission::parse_init_name;
 use super::admission::Admission;
 use super::admission::Decision;
 use super::admission::JoinRequest;
@@ -47,7 +51,34 @@ static PLAYER_IDLE: Duration = Duration::from_secs(300);
 /// How often an open port looks for players who have gone idle.
 static PLAYER_SWEEP: Duration = Duration::from_secs(60);
 
+/// The ports a player who came in by DIAL is shown to the host at. Each link
+/// gets one at random; its virtual address alone already sets it apart.
+static DIAL_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+
+/// Ids for DIAL links, unique for the life of the process.
+static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
+
 type RouteKey = (Ipv6Addr, u16);
+
+/// How the players on one open port are told apart.
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
+enum PeerKey {
+    /// Came in over UDP, and is known by the address their datagrams come
+    /// from.
+    Udp(IpAddr),
+    /// Came in over a DIAL link straight from their browser, and is known by
+    /// that link.
+    Link(u64),
+}
+
+/// Where a player's datagrams go back to.
+#[derive(Clone)]
+enum PeerReturn {
+    /// Out the open port, to this address.
+    Udp(IpAddr),
+    /// Down the DIAL link they came in on.
+    Link(UnboundedSender<Bytes>),
+}
 
 /// One address handed to one client, and the secrets that go with it.
 struct Assignment {
@@ -66,9 +97,8 @@ struct Assignment {
 /// It lasts as long as the assignment that owns it.
 struct Invite {
     port: u16,
-    /// The players the host accepted who have sent something here, keyed by
-    /// where their datagrams really come from.
-    players: HashMap<IpAddr, Player>,
+    /// The players the host accepted who have sent something here.
+    players: HashMap<PeerKey, Player>,
     /// Who the host has accepted or blocked, and who is waiting to be asked
     /// about.
     admission: Admission,
@@ -83,6 +113,8 @@ struct Invite {
 struct Player {
     /// The virtual address the host sees them at.
     virt: Ipv6Addr,
+    /// Where they really are, which is what the host admitted or blocked.
+    ip: IpAddr,
     /// When a datagram from them last arrived.
     heard: Instant,
 }
@@ -94,8 +126,8 @@ struct Joiner {
     /// may only communicate with its own players, so this is checked
     /// before anything is sent.
     host: Ipv6Addr,
-    /// Where their datagrams really come from, and go back to.
-    peer: IpAddr,
+    /// Where their datagrams go back to.
+    peer: PeerReturn,
 }
 
 struct NetworkState {
@@ -106,6 +138,8 @@ struct NetworkState {
     /// port. It is kept here rather than on the invite that issued it so
     /// that no two addresses on this proxy, host or player, are ever alike.
     joiners: HashMap<Ipv6Addr, Joiner>,
+    /// The host behind each open port, by its port number, for DIAL.
+    by_invite_port: HashMap<u16, Ipv6Addr>,
     routes: HashMap<RouteKey, UnboundedSender<Bytes>>,
 }
 
@@ -141,6 +175,7 @@ impl NetworkState {
                 for player in invite.players.values() {
                     self.joiners.remove(&player.virt);
                 }
+                self.by_invite_port.remove(&invite.port);
             }
             self.by_passcode.remove(&passcode);
             self.by_joincode.remove(&joincode);
@@ -157,18 +192,27 @@ impl NetworkState {
 /// replies come back the same way.
 pub struct Network {
     state: Mutex<NetworkState>,
+    /// The addresses of the proxies in the group (invite.peer_proxies).
+    peer_proxies: HashSet<IpAddr>,
 }
 
 impl Network {
     pub fn new() -> Self {
+        let peer_proxies = Settings::get()
+            .invite
+            .as_ref()
+            .map(|i| i.peer_proxies.iter().map(|ip| unmap(*ip)).collect())
+            .unwrap_or_default();
         Self {
             state: Mutex::new(NetworkState {
                 by_address: HashMap::new(),
                 by_passcode: HashMap::new(),
                 by_joincode: HashMap::new(),
                 joiners: HashMap::new(),
+                by_invite_port: HashMap::new(),
                 routes: HashMap::new(),
             }),
+            peer_proxies,
         }
     }
 
@@ -227,6 +271,7 @@ impl Network {
                 dual,
                 outgoing: outgoing_tx,
             });
+            state.by_invite_port.insert(port, address);
             log::info!("{} opened to the internet on UDP port {}", address, port);
         }
         Ok(assignment.invite.as_ref().unwrap().port)
@@ -363,8 +408,8 @@ impl Network {
             // and the addresses they were seen at are given up.
             let source = super::admission::Source::of(request.ip);
             let joiners = &mut state.joiners;
-            invite.players.retain(|ip, player| {
-                if source.contains(ip) {
+            invite.players.retain(|_, player| {
+                if source.contains(&player.ip) {
                     joiners.remove(&player.virt);
                     false
                 } else {
@@ -384,11 +429,49 @@ impl Network {
         Ok(())
     }
 
-    /// Hands one datagram from an internet player to the host whose open port
-    /// it arrived on, if the host has accepted them. Someone not seen before
-    /// is given a virtual address to be known by.
+    /// Hands one datagram that arrived on `address`'s open port to the host.
+    ///
+    /// Anything from another proxy in the group is dropped: a proxy relays
+    /// for browser players, who would all be seen at the proxy's address.
+    /// Browser players reach an open port with DIAL instead.
     fn deliver_invite(&self, address: Ipv6Addr, peer: SocketAddr, data: Bytes) {
         let ip = unmap(peer.ip());
+        if self.peer_proxies.contains(&ip) {
+            if parse_init_name(&data).is_some() {
+                log::info!(
+                    "Open port for {}: refusing a join relayed by proxy {}",
+                    address,
+                    ip
+                );
+            }
+            return;
+        }
+        self.admit(
+            address,
+            PeerKey::Udp(ip),
+            ip,
+            peer.port(),
+            &PeerReturn::Udp(ip),
+            data,
+        );
+    }
+
+    /// Hands one datagram from a player to the host whose open port they
+    /// came in by, if the host has accepted them. Someone not seen before is
+    /// given a virtual address to be known by.
+    ///
+    /// `ip` is where the player really is, and is what the host accepts or
+    /// blocks. `port` is the port the host sees them at, which is what a
+    /// reply comes back addressed to.
+    fn admit(
+        &self,
+        address: Ipv6Addr,
+        key: PeerKey,
+        ip: IpAddr,
+        port: u16,
+        ret: &PeerReturn,
+        data: Bytes,
+    ) {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         let known = match state
@@ -397,15 +480,16 @@ impl Network {
             .and_then(|a| a.invite.as_mut())
         {
             Some(invite) => match invite.admission.check(ip, &data, Instant::now()) {
-                Verdict::Admit => invite.players.contains_key(&ip),
+                Verdict::Admit => invite.players.contains_key(&key),
                 Verdict::Drop => return,
                 Verdict::Requested(id) => {
                     log::info!(
-                        "Port {} for {}: join request {} from {}",
+                        "Port {} for {}: join request {} from {} ({:?})",
                         invite.port,
                         address,
                         id,
-                        ip
+                        ip,
+                        key
                     );
                     return;
                 }
@@ -424,8 +508,8 @@ impl Network {
             .get_mut(&address)
             .and_then(|a| a.invite.as_mut())
             .unwrap();
-        let port = invite.port;
-        let from = match invite.players.get_mut(&ip) {
+        let invite_port = invite.port;
+        let from = match invite.players.get_mut(&key) {
             Some(player) => {
                 player.heard = Instant::now();
                 player.virt
@@ -436,9 +520,10 @@ impl Network {
                 // at, exactly like a client of this proxy.
                 let virt = fresh.unwrap();
                 invite.players.insert(
-                    ip,
+                    key,
                     Player {
                         virt,
+                        ip,
                         heard: Instant::now(),
                     },
                 );
@@ -446,20 +531,26 @@ impl Network {
                     virt,
                     Joiner {
                         host: address,
-                        peer: ip,
+                        peer: ret.clone(),
                     },
                 );
-                log::info!("Port {} for {} admits {} as {}", port, address, ip, virt);
+                log::info!(
+                    "Port {} for {} admits {} ({:?}) as {}",
+                    invite_port,
+                    address,
+                    ip,
+                    key,
+                    virt
+                );
                 virt
             }
         };
         // The host is shown the address the player was given, and never the
-        // one they are really at. Their source port is kept, since that is
-        // what a reply has to go back to.
-        let out = match Frame::new(from, peer.port(), data).encode() {
+        // one they are really at.
+        let out = match Frame::new(from, port, data).encode() {
             Ok(out) => out,
             Err(err) => {
-                log::info!("Dropping datagram from {}: {}", peer, err);
+                log::info!("Dropping datagram from {}: {}", ip, err);
                 return;
             }
         };
@@ -471,10 +562,72 @@ impl Network {
             // is not hosting a game right now.
             None => log::info!(
                 "Port {} for {} has nothing bound on {}",
-                port,
+                invite_port,
                 address,
                 LUANTI_PORT
             ),
+        }
+    }
+
+    /// Attaches a link from a browser player at `ip` to the game open on
+    /// public UDP port `port`, as though they had come in over UDP from
+    /// where they really are. Datagrams on the link are the player's own,
+    /// with no frame around them, and the host's replies come back the same
+    /// way.
+    pub fn dial(
+        self: &Arc<Self>,
+        port: u16,
+        ip: IpAddr,
+        relay: UnboundedSender<Bytes>,
+    ) -> anyhow::Result<ProxyLease> {
+        let ip = unmap(ip);
+        let address = *self
+            .state
+            .lock()
+            .unwrap()
+            .by_invite_port
+            .get(&port)
+            .context("Nothing is open on that port")?;
+        let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
+        let peer_port = rand::rngs::ThreadRng::default().random_range(DIAL_PORTS.clone());
+        log::info!(
+            "Port {} for {}: link {} dialed from {}",
+            port,
+            address,
+            link,
+            ip
+        );
+        Ok(ProxyLease::new(DialHandler {
+            network: self.clone(),
+            address,
+            link,
+            ip,
+            peer_port,
+            ret: PeerReturn::Link(relay),
+        }))
+    }
+
+    /// Forgets the player who came in on DIAL link `link`, when it closes.
+    fn undial(&self, address: Ipv6Addr, link: u64) {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let invite = match state
+            .by_address
+            .get_mut(&address)
+            .and_then(|a| a.invite.as_mut())
+        {
+            Some(invite) => invite,
+            None => return,
+        };
+        if let Some(player) = invite.players.remove(&PeerKey::Link(link)) {
+            state.joiners.remove(&player.virt);
+            log::info!(
+                "Port {} for {}: link {} closed ({})",
+                invite.port,
+                address,
+                link,
+                player.virt
+            );
         }
     }
 
@@ -496,16 +649,17 @@ impl Network {
         invite.admission.expire(now);
         let port = invite.port;
         let joiners = &mut state.joiners;
-        invite.players.retain(|ip, player| {
+        invite.players.retain(|key, player| {
             if now.duration_since(player.heard) < PLAYER_IDLE {
                 return true;
             }
             joiners.remove(&player.virt);
             log::info!(
-                "Port {} for {} forgets idle {} ({})",
+                "Port {} for {} forgets idle {} ({:?}, {})",
                 port,
                 address,
-                ip,
+                player.ip,
+                key,
                 player.virt
             );
             false
@@ -530,11 +684,24 @@ impl Network {
             Some(invite) => invite,
             None => return false,
         };
+        let peer = match &joiner.peer {
+            PeerReturn::Udp(peer) => *peer,
+            PeerReturn::Link(link) => {
+                // A link that has gone away belongs to a player on their way
+                // out, and its own lease forgets them. An empty message would
+                // be taken for the end of the lease, and no Luanti datagram
+                // is empty anyway.
+                if !data.is_empty() {
+                    let _ = link.send(data.clone());
+                }
+                return true;
+            }
+        };
         // A dual stack socket reaches an IPv4 player through the mapped
         // form of their address.
-        let ip = match (invite.dual, joiner.peer) {
+        let ip = match (invite.dual, peer) {
             (true, IpAddr::V4(v4)) => IpAddr::V6(v4.to_ipv6_mapped()),
-            _ => joiner.peer,
+            _ => peer,
         };
         invite
             .outgoing
@@ -755,6 +922,49 @@ impl LeaseHandler for BindHandler {
     fn is_live(&self) -> bool {
         // A bound port stays live until its client goes away, which drops
         // the lease.
+        true
+    }
+}
+
+/// A browser player's link to a game opened to the internet. Dropping it
+/// forgets the player.
+struct DialHandler {
+    network: Arc<Network>,
+    /// The host whose open port was dialed.
+    address: Ipv6Addr,
+    link: u64,
+    /// Where the player really is.
+    ip: IpAddr,
+    /// The port the host sees them at.
+    peer_port: u16,
+    ret: PeerReturn,
+}
+
+impl LeaseHandler for DialHandler {
+    fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        if data.len() > MAX_DATAGRAM {
+            // Nothing this large would have made it through the open port
+            // either.
+            return Ok(());
+        }
+        self.network.admit(
+            self.address,
+            PeerKey::Link(self.link),
+            self.ip,
+            self.peer_port,
+            &self.ret,
+            data,
+        );
+        Ok(())
+    }
+
+    fn close(&self) -> anyhow::Result<()> {
+        self.network.undial(self.address, self.link);
+        Ok(())
+    }
+
+    fn is_live(&self) -> bool {
+        // Live until the player goes away, which drops the lease.
         true
     }
 }
