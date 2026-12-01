@@ -33,9 +33,15 @@ static ASSIGNMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Largest datagram relayed to or from the open internet.
 static MAX_DATAGRAM: usize = 4096;
 
-/// The virtual port an in-browser Luanti server listens on. It is where a
-/// desktop player let in by a join code is put through to.
+/// The virtual port an in-browser Luanti server listens on.
 static LUANTI_PORT: u16 = 30000;
+
+/// How long an internet peer can go without sending anything before the
+/// virtual address they were given is released.
+static PLAYER_IDLE: Duration = Duration::from_secs(300);
+
+/// How often an open port looks for players who have gone idle.
+static PLAYER_SWEEP: Duration = Duration::from_secs(60);
 
 type RouteKey = (Ipv6Addr, u16);
 
@@ -47,35 +53,39 @@ struct Assignment {
     binds: usize,
     /// When a port was last bound or unbound.
     touched: Instant,
-    /// The way in for desktop players, opened the first time this
-    /// assignment's join code is redeemed.
+    /// The way in for internet players, opened when the host asks for it.
     invite: Option<Invite>,
 }
 
-/// One internet-facing UDP port, and the players allowed to use it.
+/// One internet-facing UDP port, open to anyone, and the players using it.
 ///
-/// Redeeming the join code is the only way a player gets in, so to everyone
-/// else the port is silent. It lasts as long as the assignment that owns it.
+/// It lasts as long as the assignment that owns it.
 struct Invite {
     port: u16,
-    /// The players let in, each under the virtual address the host sees
-    /// them at, keyed by where their datagrams really come from.
-    players: HashMap<IpAddr, Ipv6Addr>,
+    /// The players who have sent something here, keyed by where their
+    /// datagrams really come from.
+    players: HashMap<IpAddr, Player>,
     /// True when the socket is IPv6 and reaches IPv4 players through mapped
     /// addresses.
     dual: bool,
-    /// Whether anything has arrived on this port, and whether anything has
-    /// been turned away from it. Only the first of each is logged: what is
-    /// worth knowing is that traffic reached the proxy at all, not how much.
-    seen: bool,
-    refused: bool,
     outgoing: UnboundedSender<(SocketAddr, Bytes)>,
 }
 
-/// A desktop player, behind the virtual address the host knows them by.
+/// Clients that joined from the internet
+/// Information kept in the Assignment.
+struct Player {
+    /// The virtual address the host sees them at.
+    virt: Ipv6Addr,
+    /// When a datagram from them last arrived.
+    heard: Instant,
+}
+
+/// Clients that joined from the internet
+/// Information kept in the global NetworkState.
 struct Joiner {
-    /// The assignment whose join code let this player in. A host may only
-    /// answer its own players, so this is checked before anything is sent.
+    /// The virtual address of the host this client joined for. A host
+    /// may only communicate with its own players, so this is checked
+    /// before anything is sent.
     host: Ipv6Addr,
     /// Where their datagrams really come from, and go back to.
     peer: IpAddr,
@@ -85,8 +95,8 @@ struct NetworkState {
     by_address: HashMap<Ipv6Addr, Assignment>,
     by_passcode: HashMap<Passcode, Ipv6Addr>,
     by_joincode: HashMap<JoinCode, Ipv6Addr>,
-    /// Every virtual address handed to a player who followed an invite
-    /// link. It is kept here rather than on the invite that issued it so
+    /// Every virtual address handed to a player who came in by an open
+    /// port. It is kept here rather than on the invite that issued it so
     /// that no two addresses on this proxy, host or player, are ever alike.
     joiners: HashMap<Ipv6Addr, Joiner>,
     routes: HashMap<RouteKey, UnboundedSender<Bytes>>,
@@ -94,7 +104,7 @@ struct NetworkState {
 
 impl NetworkState {
     /// An address that nobody holds, neither a client of this proxy nor a
-    /// player let in through an invite, so that no one can be mistaken for
+    /// player who came in by an open port, so that no one can be mistaken for
     /// anyone else.
     fn free_address(&self) -> Ipv6Addr {
         loop {
@@ -117,12 +127,12 @@ impl NetworkState {
             .map(|(address, a)| (*address, a.passcode.clone(), a.joincode))
             .collect();
         for (address, passcode, joincode) in stale {
-            // Dropping the assignment closes any invite port it opened, so
-            // the players it let in go with it, and the addresses they were
-            // known by can be handed out again.
+            // Dropping the assignment closes any port it opened, so the
+            // players on it go with it, and the addresses they were known by
+            // can be handed out again.
             if let Some(invite) = self.by_address.remove(&address).and_then(|a| a.invite) {
-                for virt in invite.players.values() {
-                    self.joiners.remove(virt);
+                for player in invite.players.values() {
+                    self.joiners.remove(&player.virt);
                 }
             }
             self.by_passcode.remove(&passcode);
@@ -155,9 +165,7 @@ impl Network {
         }
     }
 
-    /// Hands out a fresh address, the passcode that goes with it, and the
-    /// join code that invites a desktop player in. Only the proxy chooses
-    /// addresses, so a client cannot claim one it was not given.
+    /// Generates a fresh address, passcode, and join code for a web client.
     pub fn assign(&self) -> (Ipv6Addr, Passcode, JoinCode) {
         let mut guard = self.state.lock().unwrap();
         guard.expire();
@@ -187,30 +195,16 @@ impl Network {
         }
     }
 
-    /// Lets `peer` through to the host that handed out `code`, and says
-    /// where to reach it: the host's address on the virtual network, which
-    /// is what another browser dials, and the internet-facing UDP port,
-    /// which is what desktop Luanti dials.
-    ///
-    /// The port is opened here rather than when the address was assigned:
-    /// most clients never host anything, and a port held open for each of
-    /// them would be a port wasted.
-    pub fn join(
-        self: &Arc<Self>,
-        code: &JoinCode,
-        peer: IpAddr,
-    ) -> anyhow::Result<(Ipv6Addr, u16)> {
-        let peer = unmap(peer);
+    /// Opens the game of the host that was issued `code` to the internet.
+    /// If it is already open, returns the existing port.
+    /// If the port open fails, returns an error.
+    pub fn open(self: &Arc<Self>, code: &JoinCode) -> anyhow::Result<u16> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         let address = *state
             .by_joincode
             .get(code)
             .context("Unknown or expired join code")?;
-        // Picked before the assignment is borrowed, since choosing an
-        // address means reading the tables it has to stay clear of. It goes
-        // unused if this player has been let in already.
-        let virt = state.free_address();
         let assignment = state
             .by_address
             .get_mut(&address)
@@ -223,35 +217,11 @@ impl Network {
                 port,
                 players: HashMap::new(),
                 dual,
-                seen: false,
-                refused: false,
                 outgoing: outgoing_tx,
             });
-            log::info!("Invite for {} opened on UDP port {}", address, port);
+            log::info!("{} opened to the internet on UDP port {}", address, port);
         }
-        let invite = assignment.invite.as_mut().unwrap();
-        let port = invite.port;
-        // The host is never told where a player really is, so each one is
-        // given an address on the virtual network to be seen at, exactly
-        // like a client of this proxy.
-        if !invite.players.contains_key(&peer) {
-            invite.players.insert(peer, virt);
-            state.joiners.insert(
-                virt,
-                Joiner {
-                    host: address,
-                    peer,
-                },
-            );
-            log::info!(
-                "Invite for {} on port {} admits {} as {}",
-                address,
-                port,
-                peer,
-                virt
-            );
-        }
-        Ok((address, port))
+        Ok(assignment.invite.as_ref().unwrap().port)
     }
 
     /// Claims a port on the address the passcode was issued for.
@@ -325,35 +295,62 @@ impl Network {
         Ok(())
     }
 
-    /// Hands one datagram from a player who was let in to the host that
-    /// invited them. Anything from anywhere else is dropped, which is what
-    /// this port looks like to the internet at large.
+    /// Hands one datagram from an internet player to the host whose open port
+    /// it arrived on. Someone not seen before is given a virtual address to
+    /// be known by.
     fn deliver_invite(&self, address: Ipv6Addr, peer: SocketAddr, data: Bytes) {
+        let ip = unmap(peer.ip());
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
-        let invite = match state
+        let known = match state
+            .by_address
+            .get(&address)
+            .and_then(|a| a.invite.as_ref())
+        {
+            Some(invite) => invite.players.contains_key(&ip),
+            None => return,
+        };
+        // Picked before the invite is borrowed, since choosing an address
+        // means reading the tables it has to stay clear of.
+        let fresh = if known {
+            None
+        } else {
+            Some(state.free_address())
+        };
+        let invite = state
             .by_address
             .get_mut(&address)
             .and_then(|a| a.invite.as_mut())
-        {
-            Some(invite) => invite,
-            None => return,
-        };
+            .unwrap();
         let port = invite.port;
-        let from = match invite.players.get(&unmap(peer.ip())) {
-            Some(virt) => *virt,
+        let from = match invite.players.get_mut(&ip) {
+            Some(player) => {
+                player.heard = Instant::now();
+                player.virt
+            }
             None => {
-                if !invite.refused {
-                    invite.refused = true;
-                    log::info!("Invite port {} turned away a datagram from {}", port, peer);
-                }
-                return;
+                // The host is never told where a player really is, so each
+                // one is given an address on the virtual network to be seen
+                // at, exactly like a client of this proxy.
+                let virt = fresh.unwrap();
+                invite.players.insert(
+                    ip,
+                    Player {
+                        virt,
+                        heard: Instant::now(),
+                    },
+                );
+                state.joiners.insert(
+                    virt,
+                    Joiner {
+                        host: address,
+                        peer: ip,
+                    },
+                );
+                log::info!("Port {} for {} admits {} as {}", port, address, ip, virt);
+                virt
             }
         };
-        if !invite.seen {
-            invite.seen = true;
-            log::info!("Invite port {} reached by {}, seen as {}", port, peer, from);
-        }
         // The host is shown the address the player was given, and never the
         // one they are really at. Their source port is kept, since that is
         // what a reply has to go back to.
@@ -370,12 +367,50 @@ impl Network {
             }
             // The host is connected, since the assignment is still here, but
             // is not hosting a game right now.
-            None => log::info!("Invite port {} has nothing bound on {}", port, LUANTI_PORT),
+            None => log::info!(
+                "Port {} for {} has nothing bound on {}",
+                port,
+                address,
+                LUANTI_PORT
+            ),
         }
     }
 
-    /// Sends one datagram out an invite port, when it is addressed to a
-    /// player the host's own join code let in. Returns false when the
+    /// Forgets the players on `address`'s open port who have sent nothing
+    /// for a while, and gives up the virtual addresses they were seen at. A
+    /// player who comes back is admitted again, under a new address.
+    fn expire_players(&self, address: Ipv6Addr) {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let invite = match state
+            .by_address
+            .get_mut(&address)
+            .and_then(|a| a.invite.as_mut())
+        {
+            Some(invite) => invite,
+            None => return,
+        };
+        let now = Instant::now();
+        let port = invite.port;
+        let joiners = &mut state.joiners;
+        invite.players.retain(|ip, player| {
+            if now.duration_since(player.heard) < PLAYER_IDLE {
+                return true;
+            }
+            joiners.remove(&player.virt);
+            log::info!(
+                "Port {} for {} forgets idle {} ({})",
+                port,
+                address,
+                ip,
+                player.virt
+            );
+            false
+        });
+    }
+
+    /// Sends one datagram out an open port, when it is addressed to a
+    /// player who came in by the host's own port. Returns false when the
     /// address belongs to somebody else, so that the datagram takes the
     /// ordinary way through the virtual network.
     fn invite_send(&self, address: &Ipv6Addr, virt: Ipv6Addr, port: u16, data: &Bytes) -> bool {
@@ -407,7 +442,7 @@ impl Network {
 
 /// An address in the one form it is remembered in, so that a player seen as
 /// ::ffff:1.2.3.4 on a dual stack socket is the same player seen as 1.2.3.4
-/// on the connection that redeemed the join code.
+/// on an IPv4 socket.
 fn unmap(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -418,22 +453,17 @@ fn unmap(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Opens one internet-facing UDP socket for an invite.
-///
-/// The port has to be one a desktop player can actually reach, so it is
-/// taken from the configured range, which is what gets opened in the
-/// firewall. With no range configured the operating system picks.
+/// Opens one internet-facing UDP socket for a game opened to the internet.
 fn open_invite_socket() -> anyhow::Result<(UdpSocket, u16, bool)> {
-    let (first, last) = match Settings::get().invite.as_ref() {
-        Some(invite) => {
-            let (first, last) = invite.port_range;
+    let (first, last) = match Settings::get().invite.as_ref().and_then(|i| i.port_range) {
+        Some((first, last)) => {
             anyhow::ensure!(first != 0 && first <= last, "invite port_range is empty");
             (first, last)
         }
         None => (0, 0),
     };
     let count = (last - first) as u32 + 1;
-    // Starting somewhere random spreads invites over the range, so a port
+    // Starting somewhere random spreads open ports over the range, so a port
     // just given up is not immediately handed to somebody else.
     let start = rand::rngs::ThreadRng::default().random_range(0..count);
     let mut last_err = None;
@@ -444,7 +474,9 @@ fn open_invite_socket() -> anyhow::Result<(UdpSocket, u16, bool)> {
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap().context("No invite port could be opened"))
+    Err(last_err
+        .unwrap()
+        .context("No port could be opened to the internet"))
 }
 
 /// Binds one UDP port on every interface. IPv6 is tried first, which on a
@@ -462,9 +494,10 @@ fn bind_invite_port(port: u16) -> anyhow::Result<(UdpSocket, u16, bool)> {
     Ok((UdpSocket::from_std(socket)?, port, dual))
 }
 
-/// Carries one invite port's traffic between the desktop players who were
-/// let in and the browser hosting the game. The task ends when the
-/// assignment that owns the invite goes away and the channel closes.
+/// Carries one open port's traffic between desktop/mobile players and the
+/// browser hosting the game. Idle remote addresses are timed out here.
+/// The task ends when the assignment that owns the port goes away and the
+/// channel closes.
 async fn invite_relay(
     network: Arc<Network>,
     address: Ipv6Addr,
@@ -472,8 +505,12 @@ async fn invite_relay(
     mut outgoing: mpsc::UnboundedReceiver<(SocketAddr, Bytes)>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut sweep = tokio::time::interval(PLAYER_SWEEP);
     loop {
         tokio::select! {
+            _ = sweep.tick() => {
+                network.expire_players(address);
+            },
             out = outgoing.recv() => {
                 let (peer, data) = match out {
                     Some(out) => out,
@@ -587,7 +624,7 @@ impl LeaseHandler for BindHandler {
         let peer = frame.peer();
         if let IpAddr::V6(v6) = peer.ip() {
             if is_network_address(&v6) {
-                // A player let in by a join code is seen at an address in
+                // A desktop player on an open port is seen at an address in
                 // this same range, so only the joiner table tells the two
                 // apart. Their reply has to leave by the port they are
                 // talking to, rather than by a translated one.

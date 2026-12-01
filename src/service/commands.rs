@@ -2,6 +2,7 @@ use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::ProxyClientHandle;
 use crate::service::ProxyServiceHandle;
+use crate::settings::Settings;
 use anyhow::Context;
 use bytes::Bytes;
 use std::net::IpAddr;
@@ -91,24 +92,28 @@ impl<'a> CommandProcessor<'a> {
                 let (address, passcode, joincode) = self.service.assign().await;
                 response = format!("ADDR {} {} {}", address, passcode, joincode);
             }
-            Some(&"JOIN") => {
+            Some(&"OPEN") => {
                 if tokens.len() != 2 {
-                    anyhow::bail!("Bad args to JOIN");
+                    anyhow::bail!("Bad args to OPEN");
                 }
-                let joincode = JoinCode::parse(tokens[1]).context("Bad join code in JOIN")?;
-                let peer = self.client.remote_addr().ip();
-                match self.service.join(&joincode, peer).await {
-                    Ok((address, port)) => {
-                        // Port is the internet-exposed UDP port, but address is the
-                        // virtual address of the serving host.
-                        response = format!("JOIN OK {} {}", port, address);
+                let joincode = JoinCode::parse(tokens[1]).context("Bad join code in OPEN")?;
+                let result = match Settings::get()
+                    .invite
+                    .as_ref()
+                    .and_then(|i| i.public_host.clone())
+                {
+                    Some(host) => self.service.open(&joincode).await.map(|port| (host, port)),
+                    None => Err(anyhow::anyhow!("invite.public_host is not configured")),
+                };
+                match result {
+                    Ok((host, port)) => {
+                        // Where internet clients connnect
+                        response = format!("OPEN OK {} {}", host, port);
                     }
                     Err(err) => {
-                        // A code that was never issued, or whose assignment
-                        // has expired, is answered rather than fatal: the
-                        // page that asked shows the player what went wrong.
-                        log::info!("C{}: JOIN refused ({})", self.client.id(), err);
-                        response = format!("JOIN FAILED");
+                        // Expired assignment or failed to open port.
+                        log::info!("C{}: OPEN refused ({})", self.client.id(), err);
+                        response = format!("OPEN FAILED");
                     }
                 }
             }
@@ -131,10 +136,8 @@ impl<'a> CommandProcessor<'a> {
                         response = format!("BIND OK");
                     }
                     Err(err) => {
-                        // An assignment that has expired, or that this proxy
-                        // never made, is how a client learns to ask for a new
-                        // address. It is answered, not fatal, and the relay is
-                        // left in place so the client can try again here.
+                        // Expired or stale (after proxy reset).
+                        // This is not fatal for clients, they can request a new address.
                         log::info!("C{}: BIND refused ({})", self.client.id(), err);
                         response = format!("BIND FAILED");
                     }

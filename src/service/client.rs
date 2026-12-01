@@ -10,19 +10,12 @@ pub type ClientId = u64;
 #[derive(Clone)]
 pub struct ProxyClientHandle {
     id: ClientId,
-    remote_addr: SocketAddr,
     inner: Arc<Mutex<ProxyClient>>,
 }
 
 impl ProxyClientHandle {
     pub fn id(&self) -> u64 {
         self.id
-    }
-
-    /// Where this client is connected from. A desktop player redeeming a
-    /// join code is let in at this address and no other.
-    pub fn remote_addr(&self) -> SocketAddr {
-        self.remote_addr
     }
 }
 
@@ -40,7 +33,6 @@ impl ProxyClient {
     pub fn into_handle(self) -> ProxyClientHandle {
         ProxyClientHandle {
             id: self.id,
-            remote_addr: self.remote_addr,
             inner: Arc::new(Mutex::new(self)),
         }
     }

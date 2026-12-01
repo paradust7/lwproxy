@@ -24,14 +24,16 @@ pub struct ServeConfig {
 pub struct HttpProxyConfig {
     pub allowed_hosts: Vec<String>,
 }
-/// UDP ports handed to desktop players who follow an invite link.
+/// The internet-facing UDP ports for desktop/android clients
 #[derive(Debug, Deserialize)]
 pub struct InviteConfig {
-    /// Inclusive range of ports to pick from. These face the internet
-    /// directly, so they are what has to be open in the firewall. Without
-    /// this section the operating system picks the port, which is only any
-    /// use where nothing stands between the proxy and the internet.
-    pub port_range: (u16, u16),
+    /// The address at which desktop/mobile players may reach this proxy over
+    /// the internet. This, along with the port, is shown to players.
+    /// If not specified, games cannot be opened to the internet.
+    pub public_host: Option<String>,
+    /// Inclusive range of UDP ports to pick from. These face the internet
+    /// directly, so must not be firewalled. If omitted, the OS chooses.
+    pub port_range: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Deserialize)]

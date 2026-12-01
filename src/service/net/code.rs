@@ -84,12 +84,11 @@ impl fmt::Display for Passcode {
 /// Length of a join code, in characters.
 pub const JOINCODE_LEN: usize = 16;
 
-/// The code a host hands out to invite a desktop player into its game.
+/// The code that lets a host open its game to desktop/mobile players on the
+/// internet.
 ///
-/// Unlike the passcode, this one is meant to travel: it goes in a link, and
-/// whoever opens that link is let through to the host. It is 64 random bits
-/// so that it cannot be found by guessing, and is written as hex so that it
-/// survives being pasted around.
+/// It is handed out with the address and passcode. It is 64 random bits so
+/// that it cannot be found by guessing.
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 pub struct JoinCode {
     code: u64,
