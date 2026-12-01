@@ -11,6 +11,8 @@ use tokio::task::JoinHandle;
 use crate::service::connectproxy::ConnectProxy;
 use crate::service::dnsproxy::DNSProxy;
 use crate::service::lease::ProxyLease;
+use crate::service::net::admission::Decision;
+use crate::service::net::admission::JoinRequest;
 use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::net::code::PROXY_ADDRESS;
@@ -54,6 +56,29 @@ impl ProxyServiceHandle {
     pub async fn open(&self, code: &JoinCode) -> anyhow::Result<u16> {
         let guard = self.inner.lock().await;
         guard.network.open(code)
+    }
+
+    pub async fn join_requests(
+        &self,
+        code: &JoinCode,
+    ) -> anyhow::Result<(usize, Vec<JoinRequest>)> {
+        let guard = self.inner.lock().await;
+        guard.network.join_requests(code)
+    }
+
+    pub async fn join_decide(
+        &self,
+        code: &JoinCode,
+        id: u64,
+        decision: Decision,
+    ) -> anyhow::Result<bool> {
+        let guard = self.inner.lock().await;
+        guard.network.join_decide(code, id, decision)
+    }
+
+    pub async fn join_unblock(&self, code: &JoinCode) -> anyhow::Result<()> {
+        let guard = self.inner.lock().await;
+        guard.network.join_unblock(code)
     }
 
     pub async fn bind(

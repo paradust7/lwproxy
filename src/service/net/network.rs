@@ -19,6 +19,10 @@ use crate::service::lease::LeaseHandler;
 use crate::service::lease::ProxyLease;
 use crate::settings::Settings;
 
+use super::admission::Admission;
+use super::admission::Decision;
+use super::admission::JoinRequest;
+use super::admission::Verdict;
 use super::code::is_network_address;
 use super::code::random_address;
 use super::code::JoinCode;
@@ -57,14 +61,17 @@ struct Assignment {
     invite: Option<Invite>,
 }
 
-/// One internet-facing UDP port, open to anyone, and the players using it.
+/// One internet-facing UDP port, and the players the host let in through it.
 ///
 /// It lasts as long as the assignment that owns it.
 struct Invite {
     port: u16,
-    /// The players who have sent something here, keyed by where their
-    /// datagrams really come from.
+    /// The players the host accepted who have sent something here, keyed by
+    /// where their datagrams really come from.
     players: HashMap<IpAddr, Player>,
+    /// Who the host has accepted or blocked, and who is waiting to be asked
+    /// about.
+    admission: Admission,
     /// True when the socket is IPv6 and reaches IPv4 players through mapped
     /// addresses.
     dual: bool,
@@ -216,6 +223,7 @@ impl Network {
             assignment.invite = Some(Invite {
                 port,
                 players: HashMap::new(),
+                admission: Admission::new(),
                 dual,
                 outgoing: outgoing_tx,
             });
@@ -295,19 +303,113 @@ impl Network {
         Ok(())
     }
 
+    /// The open port of the host that was issued `code`.
+    fn invite_for<'a>(
+        state: &'a mut NetworkState,
+        code: &JoinCode,
+    ) -> anyhow::Result<&'a mut Invite> {
+        let address = *state
+            .by_joincode
+            .get(code)
+            .context("Unknown or expired join code")?;
+        state
+            .by_address
+            .get_mut(&address)
+            .and_then(|a| a.invite.as_mut())
+            .context("Not open to the internet")
+    }
+
+    /// The join requests waiting for the host that was issued `code`, oldest
+    /// first, and how many sources it has blocked.
+    pub fn join_requests(&self, code: &JoinCode) -> anyhow::Result<(usize, Vec<JoinRequest>)> {
+        let mut guard = self.state.lock().unwrap();
+        let invite = Self::invite_for(&mut guard, code)?;
+        let requests = invite.admission.pending(Instant::now());
+        Ok((invite.admission.blocked_count(), requests))
+    }
+
+    /// Settles one join request. Returns false if it is no longer waiting.
+    pub fn join_decide(
+        &self,
+        code: &JoinCode,
+        id: u64,
+        decision: Decision,
+    ) -> anyhow::Result<bool> {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let address = *state
+            .by_joincode
+            .get(code)
+            .context("Unknown or expired join code")?;
+        let invite = state
+            .by_address
+            .get_mut(&address)
+            .and_then(|a| a.invite.as_mut())
+            .context("Not open to the internet")?;
+        let request = match invite.admission.decide(id, decision, Instant::now()) {
+            Some(request) => request,
+            None => return Ok(false),
+        };
+        log::info!(
+            "Port {} for {}: host chose {:?} for '{}' from {}",
+            invite.port,
+            address,
+            decision,
+            request.name,
+            request.ip
+        );
+        if decision == Decision::Block {
+            // Anyone already let in from what was just blocked is cut off,
+            // and the addresses they were seen at are given up.
+            let source = super::admission::Source::of(request.ip);
+            let joiners = &mut state.joiners;
+            invite.players.retain(|ip, player| {
+                if source.contains(ip) {
+                    joiners.remove(&player.virt);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        Ok(true)
+    }
+
+    /// Lifts every block on the open port of the host that was issued `code`.
+    pub fn join_unblock(&self, code: &JoinCode) -> anyhow::Result<()> {
+        let mut guard = self.state.lock().unwrap();
+        let invite = Self::invite_for(&mut guard, code)?;
+        invite.admission.clear_blocked();
+        log::info!("Port {}: host cleared its blocks", invite.port);
+        Ok(())
+    }
+
     /// Hands one datagram from an internet player to the host whose open port
-    /// it arrived on. Someone not seen before is given a virtual address to
-    /// be known by.
+    /// it arrived on, if the host has accepted them. Someone not seen before
+    /// is given a virtual address to be known by.
     fn deliver_invite(&self, address: Ipv6Addr, peer: SocketAddr, data: Bytes) {
         let ip = unmap(peer.ip());
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         let known = match state
             .by_address
-            .get(&address)
-            .and_then(|a| a.invite.as_ref())
+            .get_mut(&address)
+            .and_then(|a| a.invite.as_mut())
         {
-            Some(invite) => invite.players.contains_key(&ip),
+            Some(invite) => match invite.admission.check(ip, &data, Instant::now()) {
+                Verdict::Admit => invite.players.contains_key(&ip),
+                Verdict::Drop => return,
+                Verdict::Requested(id) => {
+                    log::info!(
+                        "Port {} for {}: join request {} from {}",
+                        invite.port,
+                        address,
+                        id,
+                        ip
+                    );
+                    return;
+                }
+            },
             None => return,
         };
         // Picked before the invite is borrowed, since choosing an address
@@ -391,6 +493,7 @@ impl Network {
             None => return,
         };
         let now = Instant::now();
+        invite.admission.expire(now);
         let port = invite.port;
         let joiners = &mut state.joiners;
         invite.players.retain(|ip, player| {

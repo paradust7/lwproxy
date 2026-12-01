@@ -1,3 +1,4 @@
+use crate::service::net::admission::Decision;
 use crate::service::net::code::JoinCode;
 use crate::service::net::code::Passcode;
 use crate::service::ProxyClientHandle;
@@ -116,6 +117,61 @@ impl<'a> CommandProcessor<'a> {
                         response = format!("OPEN FAILED");
                     }
                 }
+            }
+            // The host's browser polls this while its game is open to the
+            // internet. Reply: JOINREQS OK <blocked count> followed by
+            // <id> <name> <masked address> for each waiting request. Names
+            // and masked addresses never contain spaces.
+            Some(&"JOINREQS") => {
+                if tokens.len() != 2 {
+                    anyhow::bail!("Bad args to JOINREQS");
+                }
+                let joincode = JoinCode::parse(tokens[1]).context("Bad join code in JOINREQS")?;
+                match self.service.join_requests(&joincode).await {
+                    Ok((blocked, requests)) => {
+                        let mut out = format!("JOINREQS OK {}", blocked);
+                        for request in requests {
+                            out +=
+                                &format!(" {} {} {}", request.id, request.name, request.masked());
+                        }
+                        response = out;
+                    }
+                    Err(err) => {
+                        log::info!("C{}: JOINREQS refused ({})", self.client.id(), err);
+                        response = format!("JOINREQS FAILED");
+                    }
+                }
+            }
+            Some(&"JOINDECIDE") => {
+                if tokens.len() != 4 {
+                    anyhow::bail!("Bad args to JOINDECIDE");
+                }
+                let joincode = JoinCode::parse(tokens[1]).context("Bad join code in JOINDECIDE")?;
+                let id: u64 = tokens[2].parse().context("Bad id in JOINDECIDE")?;
+                let decision = Decision::parse(tokens[3]).context("Bad decision in JOINDECIDE")?;
+                response = match self.service.join_decide(&joincode, id, decision).await {
+                    Ok(true) => format!("JOINDECIDE OK"),
+                    // Expired, or already decided.
+                    Ok(false) => format!("JOINDECIDE GONE"),
+                    Err(err) => {
+                        log::info!("C{}: JOINDECIDE refused ({})", self.client.id(), err);
+                        format!("JOINDECIDE FAILED")
+                    }
+                };
+            }
+            Some(&"JOINUNBLOCK") => {
+                if tokens.len() != 2 {
+                    anyhow::bail!("Bad args to JOINUNBLOCK");
+                }
+                let joincode =
+                    JoinCode::parse(tokens[1]).context("Bad join code in JOINUNBLOCK")?;
+                response = match self.service.join_unblock(&joincode).await {
+                    Ok(()) => format!("JOINUNBLOCK OK"),
+                    Err(err) => {
+                        log::info!("C{}: JOINUNBLOCK refused ({})", self.client.id(), err);
+                        format!("JOINUNBLOCK FAILED")
+                    }
+                };
             }
             Some(&"BIND") => {
                 if relay_tx.is_none() {
